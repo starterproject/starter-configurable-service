@@ -1,0 +1,14 @@
+STARTER Configurable Service NEWS — User visible changes
+
+* Version 0.1.0 (2026-11-15) [Christian Brunello]
+
+- First release of starter-configurable-service: XML-driven bridge
+  between external sources/sinks and starter-core inputs/outputs.
+- Shipped plugins: file/http/process/adapter transports; json/stream
+  readers and writers; formula and sampling transforms; Tuya local
+  transports (tuya-direct, tuya-gateway).
+- TinyExpr (Zlib) bundled with formula-transform; see COPYING.ZLIB.
+- Library libstarter-configurable-service under LGPL-3+; program and
+  plugins under GPL-3+.
+- Autotools package: dist-xz, Texinfo manual (GPL/LGPL/FDL), pkg-config.
+

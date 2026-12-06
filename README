@@ -1,0 +1,103 @@
+STARTER Configurable Service
+============================
+
+1. OVERVIEW
+===========
+
+starter-configurable-service (STCS) is a STARTER satellite that turns an XML
+configuration into a running bridge between the outside world and
+starter-core inputs/outputs.
+
+Data flows through a pipeline of plugins:
+
+  transport  →  reader  →  datapoint (+ transforms)  →  ST input
+  ST output  →  datapoint  →  writer  →  transport
+
+For more detail, see the technical manual in the `doc` directory
+(sources: starter-configurable-service.texi). Rebuild Info with:
+make -C doc. PDF: make doc (or make -C doc pdf).
+
+2. PREREQUISITES
+================
+
+* GLib 2.0 / GObject / GIO / GModule (libglib2.0-dev)
+* starter-core (pkg-config: starter-core)
+* libxml2 (libxml2-dev)
+* json-glib (libjson-glib-dev)
+* libsoup 3.x or 2.4 >= 2.58 (libsoup-3.0-dev or libsoup2.4-dev)
+* Autotools (autoconf, automake, libtool, pkg-config)
+* Texinfo (makeinfo) — required by configure; also used to build the manual
+* For `make pdf`: TeX Live (`texlive-base`; add `texlive-fonts-recommended`
+  if you need Euro/extra fonts)
+
+On Debian/Ubuntu (example):
+
+    sudo apt install build-essential autoconf automake libtool pkg-config \
+      libglib2.0-dev libxml2-dev libjson-glib-dev \
+      libsoup-3.0-dev texinfo
+
+(plus a installed starter-core with pkg-config).
+
+3. BUILDING FROM SOURCE
+=======================
+
+From a release tarball, configure and build directly. To regenerate the
+Autotools build files when needed:
+
+    $ autoreconf -i          # optional: regenerate Autotools files
+    $ ./configure
+    $ make
+    $ make check             # optional: unit tests (lib + converters)
+    $ sudo make install
+
+Do not use a project-specific autogen script; autoreconf picks the host
+autoconf/automake/libtool versions correctly.
+
+Documentation (Info):
+
+    $ make -C doc
+
+4. RUNNING
+==========
+
+    $ starter-configurable-service --config /path/to/service.xml
+    $ starter-configurable-service --version
+    $ starter-configurable-service --help
+
+Default plugin directory is $(libdir)/starter/configurable-service/plugins
+(override with --plugin-dir or STCS_PLUGIN_PATH).
+
+See the manual and the samples under examples/space-track/,
+examples/shelly-ht/, examples/tuya-direct/, and examples/current-time/
+for the configuration language. The current-time example also builds
+and installs a small helper binary used by process-transport.
+
+Built-in transports include file, http, process, adapter, and Tuya
+local (`tuya-direct`, `tuya-gateway` under plugins/transport/tuya-local/).
+
+5. CHANGE HISTORY
+=================
+
+User-visible changes are summarized in the NEWS file. The ChangeLog
+file records a chronological list of significant changes.
+
+6. LICENSE
+==========
+
+This project uses a dual-licensing strategy:
+* The service executable, plugins, and examples are distributed under the
+  GNU General Public License (GPL) version 3 or later.
+  See the 'COPYING' file for details.
+* The libstarter-configurable-service library and public headers are
+  distributed under the GNU Lesser General Public License (LGPL)
+  version 3 or later. See the 'COPYING.LESSER' file for details.
+
+The formula-transform plugin embeds TinyExpr by Lewis Van Winkle
+(http://CodePlea.com), distributed under the Zlib license. See
+'COPYING.ZLIB' and the notices in
+plugins/transform/formula-transform/tinyexpr.c and tinyexpr.h.
+
+7. AUTHORS
+==========
+
+See the AUTHORS file for a complete list of contributors.

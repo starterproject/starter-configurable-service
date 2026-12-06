@@ -1,0 +1,78 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Example: Tuya local device via tuya-direct (protocol auto-detect).
+
+  Edit host / device-id / local-key before running. Do not commit real keys.
+
+  Reader and writer share one TCP via <socket-group>.
+  DPS JSON shape from transport: {"1":true,"2":210,...}
+-->
+<stcs version="1">
+
+  <global>
+    <service-name>ST:TuyaDemo</service-name>
+    <service-version>0.1.0</service-version>
+  </global>
+
+  <transports>
+    <transport id="tuya-rx" plugin="tuya-direct">
+      <socket-group>demo-device</socket-group>
+      <host>192.168.1.50</host>
+      <port>6668</port>
+      <device-id>REPLACE_DEVICE_ID</device-id>
+      <local-key>0123456789abcdef</local-key>
+      <mode>read</mode>
+      <heartbeat-s>9</heartbeat-s>
+      <status-on-connect>true</status-on-connect>
+      <stale-timeout-s>120</stale-timeout-s>
+    </transport>
+    <transport id="tuya-tx" plugin="tuya-direct">
+      <socket-group>demo-device</socket-group>
+      <host>192.168.1.50</host>
+      <port>6668</port>
+      <device-id>REPLACE_DEVICE_ID</device-id>
+      <local-key>0123456789abcdef</local-key>
+      <mode>write</mode>
+    </transport>
+  </transports>
+
+  <datapoints>
+    <datapoint id="dp1"/>
+    <datapoint id="dp2"/>
+  </datapoints>
+
+  <readers>
+    <reader id="tuya-json" plugin="json-reader" transport="tuya-rx">
+      <map datapoint="dp1" path="$['1']"/>
+      <map datapoint="dp2" path="$['2']"/>
+    </reader>
+  </readers>
+
+  <writers>
+    <writer id="tuya-out" plugin="json-writer" transport="tuya-tx">
+      <template><![CDATA[
+{ "1": false, "2": 0 }
+]]></template>
+      <map datapoint="dp1" path="$['1']"/>
+      <map datapoint="dp2" path="$['2']"/>
+    </writer>
+  </writers>
+
+  <inputs>
+    <input name="TuyaDemo:dp1" description="DPS 1" val="0"/>
+    <input name="TuyaDemo:dp2" description="DPS 2" val="0"/>
+  </inputs>
+
+  <outputs>
+    <output name="TuyaDemo:set1" description="Write DPS 1" val="0"/>
+    <output name="TuyaDemo:set2" description="Write DPS 2" val="0"/>
+  </outputs>
+
+  <bindings>
+    <bind datapoint="dp1" input="TuyaDemo:dp1"/>
+    <bind datapoint="dp2" input="TuyaDemo:dp2"/>
+    <bind datapoint="dp1" output="TuyaDemo:set1"/>
+    <bind datapoint="dp2" output="TuyaDemo:set2"/>
+  </bindings>
+
+</stcs>

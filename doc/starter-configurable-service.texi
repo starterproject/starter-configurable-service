@@ -1,0 +1,2009 @@
+\input texinfo   @c -*-texinfo-*-
+@setfilename starter-configurable-service.info
+@settitle Starter Configurable Service Documentation
+@include version.texi
+
+@paragraphindent 0
+
+@copying
+Copyright @copyright{} 2026 Christian Brunello.
+
+Permission is granted to copy, distribute and/or modify this document
+under the terms of the GNU Free Documentation License, Version 1.3
+or any later version published by the Free Software Foundation;
+with no Invariant Sections, no Front-Cover Texts, and no Back-Cover Texts.
+A copy of the license is included in the section entitled ``GNU Free
+Documentation License''.
+@end copying
+
+@dircategory Software development
+@direntry
+* starter-configurable-service: (starter-configurable-service).  XML-driven bridge for starter-core.
+@end direntry
+
+@titlepage
+@title STARTER Configurable Service
+@subtitle XML-driven bridge for starter-core
+@author Christian Brunello
+@page
+@vskip 0pt plus 1filll
+@insertcopying
+@end titlepage
+
+@ifnottex
+@node Top
+@top STARTER Configurable Service
+@insertcopying
+@end ifnottex
+
+@contents
+
+@node Introduction
+@unnumbered Introduction
+
+When I started using @acronym{STARTER} in my own house, I began writing
+many small services.  I wrote one for the weather, one for the clock, one
+for the Shelly devices, one for the boiler, and so on.
+
+Every new service started from an existing skeleton, so I ended up with a
+lot of duplicated code.  Sometimes I found a bug in one service, fixed
+it, and then had to carry the same fix into every other service that
+shared that code.  That was becoming heavy.
+
+So I asked myself: every service fetches data from somewhere
+and exposes it to @command{starter-core} in the same way. Is there a way to unify the code and change
+only the details at runtime?  That is how
+@command{starter-configurable-service} (@acronym{STCS}) was born.
+
+The service is essentially a @emph{double pipeline}: from an external
+source toward an @code{STInput}, or from an @code{STOutput} toward
+an external destination.  In the middle sit a series of elements
+(transports, readers, writers, datapoints, transforms) that can reshape
+or normalise the data before it is published or written.  Instead of a
+dedicated C binary per device or @acronym{API}, you describe those pieces
+in one @acronym{XML} file and load plugins for the concrete protocols.
+
+Of course it will never cover every use case.  Some I/O paths or services
+are complex and need fine-grained, dedicated handling.  With
+@acronym{STCS} we can cover most situations; for the rest we still write
+a purpose-built service.
+
+@acronym{STARTER} (@emph{Simple distribuTed smART conTrollER}) itself
+remains the automation brain: rules live in @command{starter-core}.
+@acronym{STCS} is only the bridge.
+
+This manual is organised in two layers:
+
+@itemize
+@item
+@emph{Presentation} chapters explain what the service is, how pieces fit
+together, and how to build and run it---without drowning in every XML
+attribute.
+@item
+@ref{Configuration Overview} sketches the document shape and shipped
+plugins; @ref{Configuration Examples} walks through ready-made
+@acronym{XML} samples; @ref{Configuration Reference} spells out every
+option (see @ref{Configuration Tips} at the end of that chapter if you
+know the goal).  @ref{Writing Plugins} explains how to add your own.
+@end itemize
+
+The program, plugins, and examples are under the @acronym{GPL} version 3
+or later (@pxref{GNU General Public License});
+@code{libstarter-configurable-service} is under the @acronym{LGPL}
+version 3 or later (@pxref{GNU Lesser General Public License}).  This
+manual is under the @acronym{FDL}
+(@pxref{GNU Free Documentation License}).
+
+@node Concepts
+@chapter Concepts
+
+@node Pipeline Overview
+@section Pipeline Overview
+
+All live values inside @acronym{STCS} are @code{gdouble}. Text and binary
+payloads are converted at the edges (readers and writers). The usual
+directions are:
+
+@example
+external source
+  → transport (read)
+  → reader (parse → numbers)
+  → datapoint (+ optional transforms)
+  → bind → STInput
+@end example
+
+@example
+STOutput
+  → bind → datapoint
+  → writer (numbers → payload)
+  → transport (write)
+@end example
+
+A second datapoint can be bound to the same @code{STOutput} with
+@code{role="feedback"} so that device state can be mirrored back and
+manual overrides detected (@pxref{Command and Feedback}).
+
+@node Component Roles
+@section Component Roles
+
+@table @asis
+@item Transport
+Moves opaque bytes between the service and the outside world (file,
+@acronym{HTTP}, child process, @dots{}). A read transport delivers
+payloads; a write transport accepts a payload and reports success or
+failure.
+
+@item Reader
+Consumes payloads from exactly one read transport, extracts numbers, and
+pushes them into datapoints.
+
+@item Writer
+Watches datapoints, builds a payload, and sends it through exactly one
+write transport.
+
+@item Datapoint
+Named numeric value in the pipeline. Optional transforms sit on the
+datapoint and reshape every push.
+
+@item Transform
+A pure numeric stage on a datapoint (formula, sampling window, @dots{}).
+
+@item Binding
+Connects a datapoint to an @code{STInput} or @code{STOutput} declared in the
+same configuration.
+@end table
+
+Each transport may be claimed by at most one reader @emph{or} one
+writer---not both, and not shared.
+
+@node Thinking in Pipelines
+@section Thinking in Pipelines
+
+@acronym{STCS} is not where you write automation logic. That belongs in
+@command{starter-core} rules. This service is a @emph{bridge}: you shape
+each external signal as a short pipeline that ends on an @code{STInput}
+or starts from an @code{STOutput}.
+
+Ask three questions for every device or feed:
+
+@enumerate
+@item
+@strong{What should enter STARTER?} A temperature, a clock, a switch
+state---anything the rules might @emph{read}. That wants a
+@emph{read pipeline}: transport → reader → datapoint →
+@code{<bind @dots{} input="..."/>}.
+@item
+@strong{What should leave STARTER?} A setpoint, a relay command---anything
+the rules might @emph{write}. That wants a @emph{write pipeline}:
+@code{<bind @dots{} output="..."/>} → datapoint → writer → transport.
+@item
+@strong{Does the device report its own state?} If yes, add a
+@emph{feedback} datapoint on the same output (@code{role="feedback"}) so
+@acronym{STCS} can mirror the field and detect manual overrides
+(@pxref{Command and Feedback}).
+@end enumerate
+
+Numeric cosmetics (unit conversion, rounding, averaging) stay on
+datapoint transforms. Decisions such as ``turn the light on after
+sunset'' stay in the core rules file.
+
+@subheading Example: Time as an input
+
+Suppose you want rules that depend on the time of day (for example
+minutes since midnight). Time is not a lamp---it is a @emph{sensor} for
+the automation brain.
+
+@enumerate
+@item
+Choose a source: a small helper that prints JSON, an @acronym{HTTP}
+clock @acronym{API}, or a file updated by cron.
+@item
+Configure a @emph{read} transport (@code{process-transport} or
+@code{http-transport}) that fetches that payload on a schedule.
+@item
+Map the field with @code{json-reader} (or @code{stream-reader}) into a
+datapoint, optionally through @code{text-to-value type="date"} to obtain
+@code{day-minutes}.
+@item
+Bind the datapoint to an @code{STInput}, e.g.@: @code{CLK:DayMinutes}.
+@end enumerate
+
+From there, @command{starter-core} sees a normal input. A rule can compare
+it to sunset, a schedule, or another service---without @acronym{STCS}
+knowing anything about lamps.
+
+@subheading Example: A light switched by those rules
+
+The lamp is the @emph{actuator}. It usually needs both directions:
+
+@itemize
+@item
+@strong{Command.} An @code{STOutput} (e.g.@: @code{KitEastLight:switch})
+bound to a command datapoint, a @code{stream-writer} that turns
+@code{0}/@code{1} into @code{false}/@code{true}, and an
+@code{http-transport} with @code{write-target=url} that calls the device
+@acronym{RPC}.
+@item
+@strong{Feedback.} A second transport (or the same status endpoint on a
+poll) read by @code{json-reader} into a feedback datapoint bound to the
+@emph{same} output with @code{role="feedback"}.
+@end itemize
+
+The ``if time past sunset then light on'' logic lives in the core. This
+service only keeps the output aligned with the physical switch and
+pushes commands when the core (or a peer) changes the value.
+
+@subheading Example: Sensor only
+
+An outdoor temperature from a JSON @acronym{API} is a one-way story:
+poll with @code{http-transport}, parse with @code{json-reader}, optional
+@code{formula-transform} / @code{sampling-transform}, bind to an input.
+No writer, no output.
+
+@subheading Example: Setpoint only (with optional echo)
+
+A boiler flow setpoint is primarily a write pipeline. If the cloud or
+device also returns the current setpoint, add a feedback map so the
+@code{STOutput} does not drift from reality and so a change made on
+the boiler panel can raise @code{MANUAL_OVERRIDE}.
+
+@subheading A practical sketch
+
+@example
+Want: rules use time + drive a Shelly switch
+
+STCS config:
+  [read]  process/http ``now''
+          → json-reader → DayMinutes → INPUT
+  [read]  http GetStatus → json-reader
+          → switch-fb → OUTPUT (feedback)
+  [write] OUTPUT (command)
+          → stream-writer → http Switch.Set
+
+starter-core rules:
+  when DayMinutes crosses threshold
+    → set KitEastLight:switch
+@end example
+
+Draw the arrows on paper before editing @acronym{XML}. If a value is
+consumed by rules, it must become an input. If a value is produced by
+rules, it must become an output---and if the hardware talks back, give
+that output a feedback path.
+
+@node How Plugins Fit In
+@section How Plugins Fit In
+
+Almost every concrete behaviour (how to talk @acronym{HTTP}, how to parse
+JSON, how to evaluate a formula) lives in a @dfn{plugin}: a shared library
+(@code{.so}) loaded at runlevel 0.
+
+@itemize
+@item
+At startup the service scans a plugin directory (see @option{--plugin-dir}
+/ @env{STCS_PLUGIN_PATH}).
+@item
+Each module exports metadata (name, category, version). The name is what
+you put in the config @code{plugin="..."} attribute.
+@item
+Categories are @code{transport}, @code{reader}, @code{writer}, and
+@code{transform}.
+@item
+When the @acronym{XML} is parsed, @acronym{STCS} instantiates the named
+plugin and feeds it its configuration subtree.
+@end itemize
+
+Shipped plugins cover common cases; custom devices or protocols are added
+by dropping another @code{.so} in the plugin directory
+(@pxref{Writing Plugins}).
+
+@node Runlevels
+@section Runlevels
+
+The process boots through internal runlevels (advanced by a short timer):
+
+@table @code
+@item 0
+Scan the plugin directory and register plugin types.
+@item 1
+Parse the @acronym{XML} config and instantiate objects.
+@item 2
+Wire bindings, reader sync hooks, and writer acknowledgement hooks.
+@item 3
+Start the starter-core server (service name / version from
+@code{<global>}) so peer discovery and D-Bus I/O become available.
+@end table
+
+Feedback alignment before runlevel 3 is treated as startup sync (no manual
+override). From runlevel 3 onward, idle mismatches can raise
+@code{MANUAL_OVERRIDE} on the output (@pxref{Command and Feedback}).
+
+@node Command and Feedback
+@section Command and Feedback
+
+@subheading Command path
+
+@enumerate
+@item
+An @code{STOutput} value changes (local set or peer write).
+@item
+The command binding pushes the value into the command datapoint
+(transforms run).
+@item
+The writer rebuilds its template and starts a transport write.
+@item
+On completion or error the writer acknowledgement hook updates the output
+write state (@code{idle} / @code{failed}). Pending writes skip
+manual-override logic on feedback mismatches.
+@end enumerate
+
+Write transports keep a queue of depth 1: a newer write replaces a pending
+one (the superseded attempt is cancelled).
+
+@subheading Feedback path
+
+@enumerate
+@item
+A reader begins/ends a parse; linked outputs are marked syncing.
+@item
+Mapped feedback datapoints receive device values.
+@item
+While syncing, the runtime can align the @code{STOutput} to feedback.
+@item
+After runlevel 3, an @emph{idle} mismatch (device ≠ commanded, no pending
+write, settle-delay elapsed) sets @code{MANUAL_OVERRIDE} and updates the
+output from feedback.
+@item
+Optional @code{<override-timeout>} on the output clears the override after
+a duration. @code{0} or absent means never auto-clear.
+@end enumerate
+
+Failed writes that later see a feedback mismatch align to the device and
+clear the failed state without raising override.
+
+Detailed bind attributes are in @ref{Bindings Reference}.
+
+@node Building and Installing
+@chapter Building and Installing
+
+@node Dependencies
+@section Dependencies
+
+@itemize
+@item GLib 2.0 / GObject / GIO / GModule
+@item @command{starter-core} (pkg-config module @code{starter-core})
+@item libxml2
+@item json-glib
+@item libsoup 3.x, or libsoup 2.4 @math{\ge} 2.58
+@item Autotools (@command{autoconf}, @command{automake}, @command{libtool})
+@item Texinfo (@command{makeinfo}) to build this manual
+@end itemize
+
+@node Build Steps
+@section Build Steps
+
+From a release tarball you can configure and build directly. From a
+source tree (or whenever the generated build files need
+refreshing), optionally realign the package with @command{autoreconf}
+(do not use a project-specific @file{autogen.sh}):
+
+@example
+$ autoreconf -i   # optional: regenerate Autotools files
+$ ./configure
+$ make
+$ make check      # optional: unit tests
+$ sudo make install
+@end example
+
+Plugins install under the package plugin directory (override at runtime
+with @option{--plugin-dir} or @env{STCS_PLUGIN_PATH}).
+
+@example
+$ make doc          # PDF manual
+$ make -C doc info  # Info manual
+@end example
+
+@node Running the Service
+@chapter Running the Service
+
+@node Command Line
+@section Command Line
+
+@example
+starter-configurable-service [OPTION...]
+@end example
+
+@table @option
+@item -h, --help
+Print a short usage summary (provided automatically by GLib
+@code{GOptionContext}) and exit.
+
+@item -c, --config=@var{FILE}
+Path to the service configuration file (required for a useful run).
+
+@item -P, --config-preprocessor=@var{CMD}
+Shell command used to preprocess the config before parsing.
+@code{@{F@}} is replaced with the config path. An empty value disables
+preprocessing. Default may also come from
+@env{STCS_CONFIG_PREPROCESSOR}.
+
+@item -p, --plugin-dir=@var{DIR}
+Directory to scan for @code{.so} plugins. Falls back to
+@env{STCS_PLUGIN_PATH}, then the compile-time default install path.
+
+@item -V, --version
+Print the version string and exit.
+@end table
+
+@node Logging
+@section Logging
+
+The service uses GLib message logging. Domains follow component names
+(e.g.@: @code{http-transport}, @code{datapoint}, @code{process-transport}).
+
+@strong{DEBUG} and @strong{INFO} are off by default so journald is not
+flooded on every poll. Enable them with @env{G_MESSAGES_DEBUG}:
+
+@example
+# everything
+G_MESSAGES_DEBUG=all starter-configurable-service --config …
+
+# one or more domains (space-separated)
+G_MESSAGES_DEBUG="http-transport datapoint" \
+  starter-configurable-service --config …
+@end example
+
+Under systemd, set it in the unit:
+
+@example
+[Service]
+Environment=G_MESSAGES_DEBUG=all
+@end example
+
+@strong{WARNING}, @strong{CRITICAL}, and @strong{ERROR} always appear.
+
+@node Configuration Overview
+@chapter Configuration Overview
+
+Root element:
+
+@example
+<?xml version="1.0" encoding="UTF-8"?>
+<stcs version="1">
+  <global>...</global>
+  <transports>...</transports>
+  <datapoints>...</datapoints>
+  <readers>...</readers>
+  <writers>...</writers>
+  <inputs>...</inputs>
+  <outputs>...</outputs>
+  <bindings>...</bindings>
+</stcs>
+@end example
+
+Top-level sections are conventional; include only what the service needs.
+Next, @ref{Configuration Examples} walks through ready-made @acronym{XML}
+samples (@file{examples/space-track/}, @file{examples/shelly-ht/},
+@file{examples/current-time/}, @file{examples/tuya-direct/}). Element
+names and attributes for every shipped plugin are listed in
+@ref{Configuration Reference}. Plugin @emph{source} sketches are in
+@ref{Writing Plugins}.
+
+@section Shipped Plugins
+
+@table @code
+@item file-transport
+Read or write a local file.
+@item http-transport
+@acronym{HTTP} client (GET poll, POST/PUT body write, or URL write).
+@item process-transport
+Oneshot external command (stdout read or stdin write).
+@item adapter-transport
+Long-lived @acronym{GDBus} peer client for
+@command{starter-configurable-adapter} (@code{org.starter.Adapter}).
+@item tuya-direct
+Tuya local device over @acronym{TCP} (direct @acronym{IP}).
+@item tuya-gateway
+Tuya sub-device via a LAN hub/gateway.
+@item json-reader / stream-reader
+Parse JSON or opaque byte streams into datapoints.
+@item json-writer / stream-writer
+Build JSON or text/binary templates from datapoints.
+@item formula-transform
+Evaluate a TinyExpr formula on each push.
+@item sampling-transform
+Reduce a sliding or held window of samples.
+@end table
+
+@node Configuration Examples
+@chapter Configuration Examples
+
+This chapter walks through the ready-made @acronym{XML} samples under
+@file{examples/}. They are configuration examples (how to wire shipped
+plugins), not plugin source code---for that, see @ref{Writing Plugins}.
+
+The samples below are meant to be read alongside
+@ref{Thinking in Pipelines}: most are pure @emph{sensor} services---data
+enter STARTER; nothing is commanded. @file{examples/tuya-direct/} also
+shows a command path.
+
+@section SpaceTrack (@file{examples/space-track/space-track.stcs.xml})
+
+@subheading What it does
+
+@command{ST:SpaceTrack} polls a public @acronym{HTTP} @acronym{API}
+(@uref{https://api.wheretheiss.at/v1/satellites/25544}) for the
+International Space Station (NORAD id 25544) and publishes three
+starter-core inputs:
+
+@itemize
+@item @code{SPTR:latitude}
+@item @code{SPTR:longitude}
+@item @code{SPTR:altitude} (kilometres)
+@end itemize
+
+There is no @code{<writers>} section and no @code{<outputs>}: the
+service only feeds the core. Any rule such as ``notify when the ISS is
+overhead'' would live in @command{starter-core}, not in this file.
+
+@subheading Pipeline sketch
+
+@example
+every 15 minutes:
+  GET wheretheiss.at JSON
+    → json-reader
+    → datapoints (round to 0.0001)
+    → SPTR:latitude / longitude / altitude
+@end example
+
+@subheading Block by block
+
+@table @asis
+@item @code{<global>}
+Registers the service as @code{ST:SpaceTrack} version @code{0.1.0} with
+starter-core / mDNS at runlevel 3.
+
+@item @code{<transports>} --- @code{iss-http}
+@code{http-transport} in read mode: @code{GET} the satellite URL,
+@code{Accept: application/json}, @code{auth type="none"}.
+@code{<poll-cron>0 0 */15 * * *</poll-cron>} fires every fifteen minutes
+on the clock (millisecond and second fields zero).
+
+@item @code{<datapoints>}
+Three ids (@code{latitude}, @code{longitude}, @code{altitude}). Each has
+a @code{formula-transform} that rounds to four decimal places
+(@code{floor(# * 10000 + 0.5) / 10000}) so tiny float jitter does not
+dominate history or rule chatter.
+
+@item @code{<readers>} --- @code{iss_json}
+@code{json-reader} bound to @code{iss-http}. Three maps copy
+@code{$.latitude}, @code{$.longitude}, and @code{$.altitude} into the
+matching datapoints. Values are already numeric in JSON, so no
+@code{<text-to-value>} is required.
+
+@item @code{<inputs>}
+Declares the three @code{STInput}s with ranges suitable for Earth
+coordinates and LEO altitude. @code{unit="null"} (plain numbers);
+@code{step="0.0001"} matches the transform.
+
+@item @code{<bindings>}
+Links each datapoint to its input. That closes the read pipeline: after
+a successful poll, starter-core peers see updated @code{SPTR:*} values.
+@end table
+
+@subheading How to run it
+
+@example
+$ starter-configurable-service \
+    --config examples/space-track/space-track.stcs.xml
+@end example
+
+Requires network access to the @acronym{API}. Adjust @code{<poll-cron>}
+if you need a different refresh rate (respect the remote service's usage
+expectations).
+
+@section Shelly H&T (@file{examples/shelly-ht/shelly-ht.stcs.xml})
+
+@subheading What it does
+
+@command{ST:Shelly-HT} polls a Shelly Humidity & Temperature device on
+the local network (Gen1-style @code{/status} JSON) and publishes two
+starter-core inputs:
+
+@itemize
+@item @code{ShellyHT:temperature} (@code{celsius})
+@item @code{ShellyHT:humidity} (@code{percent})
+@end itemize
+
+Again there is no writer and no output: the device is treated only as a
+pair of sensors. Climate or alert rules belong in @command{starter-core}.
+
+@subheading Pipeline sketch
+
+@example
+every 15 seconds:
+  GET http://<device>/status
+    → json-reader ($.tmp.value / $.hum.value)
+    → datapoints temperature / humidity
+    → ShellyHT:temperature / ShellyHT:humidity
+@end example
+
+@subheading Block by block
+
+@table @asis
+@item @code{<global>}
+Registers @code{ST:Shelly-HT} version @code{0.1.0}.
+
+@item @code{<transports>} --- @code{status-http}
+@code{http-transport} @code{GET} to the device @code{/status} URL
+(placeholder @code{192.168.1.100}---change it to your H&T address),
+@code{Accept: application/json}, no auth.
+@code{<poll-cron>0 */15 * * * *</poll-cron>} runs every fifteen seconds.
+
+@item @code{<datapoints>}
+@code{temperature} and @code{humidity} with no transforms (the device
+already reports usable floats).
+
+@item @code{<readers>} --- @code{status-json}
+@code{json-reader} on @code{status-http}. Gen1 Shelly H&T nests the
+values under @code{$.tmp.value} and @code{$.hum.value}.
+
+@item @code{<inputs>}
+@code{ShellyHT:temperature} (@math{-10}..@math{50}@math{^\circ}C) and
+@code{ShellyHT:humidity} (0..100 %).
+
+@item @code{<bindings>}
+Each datapoint to its input---read pipeline complete.
+@end table
+
+@subheading How to run it
+
+@enumerate
+@item
+Edit @code{<url>} in the config so the host matches your Shelly H&T.
+@item
+Run:
+@end enumerate
+
+@example
+$ starter-configurable-service \
+    --config examples/shelly-ht/shelly-ht.stcs.xml
+@end example
+
+If your firmware exposes a different JSON layout (e.g.@: Gen2
+@code{Shelly.GetStatus}), adjust the @code{path=} attributes on the
+reader maps accordingly.
+
+@section Current Time (@file{examples/current-time/})
+
+@subheading What it does
+
+@command{ST:Time} runs a tiny helper binary (@command{current-time}) via
+@code{process-transport}. The helper prints one JSON object with local
+wall-clock fields and exits. @acronym{STCS} maps selected fields to
+starter-core inputs:
+
+@itemize
+@item @code{TIME:year}, @code{TIME:month}, @code{TIME:day}
+@item @code{TIME:hour}, @code{TIME:minute}
+@item @code{TIME:minuteOfDay} (minutes since local midnight)
+@end itemize
+
+This is the ``time as an input'' pattern from @ref{Thinking in
+Pipelines}: rules in @command{starter-core} can schedule on the clock;
+@acronym{STCS} only refreshes the numbers.
+
+@subheading Helper binary
+
+@file{examples/current-time/current-time.c} is built and installed as
+@code{$(bindir)/current-time}. Sample output:
+
+@example
+@{"year": 2026, "month": 10, "day": 3,
+ "hour": 8, "minute": 15, "second": 0,
+ "dayMinutes": 495, "daySeconds": 29700,
+ "unix": 1759473300,
+ "UTCOffset": 7200000000,
+ "timezone": "CEST"@}
+@end example
+
+(Exact @code{UTCOffset} / @code{timezone} depend on the host.)
+
+@subheading Pipeline sketch
+
+@example
+every minute:
+  exec current-time → stdout JSON
+    → json-reader
+    → datapoints
+    → TIME:* inputs
+@end example
+
+@subheading Block by block
+
+@table @asis
+@item @code{<global>}
+Registers @code{ST:Time} version @code{0.1.0}.
+
+@item @code{<transports>} --- @code{current-time-process}
+@code{process-transport} in @code{read} mode. @code{<command>} points at
+the installed helper (@code{@@bindir@@/current-time} in the
+@file{.xml.in} template, substituted at build time).
+@code{<user>starter</user>} (change if that account is missing),
+@code{<timeout-ms>1000</timeout-ms>},
+@code{<poll-cron>0 1 * * * * *</poll-cron>} (every minute at second 1).
+
+@item @code{<datapoints>}
+Six ids matching the JSON keys we care about (@code{minuteOfDay} is fed
+from @code{dayMinutes}).
+
+@item @code{<readers>} --- @code{current-time-json}
+@code{json-reader} maps @code{$.year} @dots{} @code{$.minute} and
+@code{$.dayMinutes} → @code{minuteOfDay}. Unused helper fields are
+ignored.
+
+@item @code{<inputs>}
+@code{TIME:*} with @code{flags="no-history"} so minute ticks do not fill
+the core history database.
+
+@item @code{<bindings>}
+Each datapoint to its input.
+@end table
+
+@subheading How to run it
+
+@example
+$ ./configure && make && sudo make install
+$ starter-configurable-service --config \
+  examples/current-time/current-time.stcs.xml
+@end example
+
+After @command{make install}, the same file is also under
+@file{$(datadir)/starter-configurable-service/examples/current-time/}.
+Ensure @code{<command>} matches where the helper binary was installed
+(or run from a tree where @code{bindir} was set accordingly). The
+process-transport @code{<user>} must exist on the host and the service
+must be allowed to @code{setuid} to it.
+
+@node Configuration Reference
+@chapter Configuration Reference
+
+This chapter is the detailed option list for configuration authors.
+Attribute tables for each plugin follow. When you know the goal
+(HTTPS login, long-lived peer, binary blob, @dots{}) but not yet which
+plugins to combine, see @ref{Configuration Tips} at the end of this
+chapter.
+
+@node Document and Global
+@section Document and Global
+
+@table @code
+@item <stcs version="1">
+Root element. @code{version} is the config schema version.
+@item <service-name>
+Human-readable identity registered with starter-core / mDNS.
+@item <service-version>
+@code{major.minor.micro}, each component in @math{0..255}.
+@end table
+
+@node Cron Reference
+@section Cron Expressions
+
+Where a transport accepts @code{<poll-cron>}, the schedule uses
+@strong{6 or 7} fields:
+
+@example
+ms sec min hour dom month [dow]
+@end example
+
+Examples: @code{0 0 * * * *} (every minute on the clock);
+@code{0 0 */15 * * *} (every 15 minutes); @code{0 */30 * * * *} (every
+30 seconds).
+
+@node Transports Reference
+@section Transports
+
+Declare under @code{<transports>}. Each entry needs @code{id} and
+@code{plugin}.
+
+@node File Transport Reference
+@subsection file-transport
+
+@example
+<transport id="file-in" plugin="file-transport">
+  <path>/var/tmp/in.json</path>
+  <mode>read</mode>              <!-- read | write | append -->
+  <read-mode>stream</read-mode>  <!-- stream | window -->
+  <reopen>reopen</reopen>        <!-- keep | reopen -->
+  <poll-cron>0 0 * * * *</poll-cron>
+</transport>
+@end example
+
+@table @code
+@item path
+File path.
+@item mode
+@code{read}, @code{write}, or @code{append} (exclusive).
+@item read-mode / write-mode
+@code{stream} (whole file / stream) or @code{window} (fixed
+@code{offset}+@code{size}).
+@item reopen
+@code{keep} or @code{reopen}: how the file descriptor is handled across
+operations.
+@item poll-cron
+Optional for read: periodic re-read.
+@item offset / size
+Required for @code{window} mode (byte offset and length).
+@end table
+
+@node HTTP Transport Reference
+@subsection http-transport
+
+@itemize
+@item @code{GET} with @code{<poll-cron>} = read.
+@item @code{POST}/@code{PUT} (no poll) = write; payload as body by default.
+@item @code{GET}/@code{POST}/@code{PUT} with
+@code{<write-target>url</write-target>} = write by substituting
+@code{@{@{payload@}@}} in @code{<url>} (percent-encoded); empty body.
+@end itemize
+
+@example
+<transport id="http-status" plugin="http-transport">
+  <url>https://example.com/api/v1/status</url>
+  <method>GET</method>
+  <headers>
+    <header name="Accept" value="application/json"/>
+  </headers>
+  <poll-cron>0 0 */5 * * *</poll-cron>
+  <cookie-jar>/var/tmp/cookies.txt</cookie-jar>
+  <auth type="none"/>
+</transport>
+@end example
+
+@table @code
+@item url
+Request URL. For URL writes, include @code{@{@{payload@}@}}.
+@item method
+@code{GET}, @code{POST}, or @code{PUT}.
+@item write-target
+@code{body} (default) or @code{url}.
+@item headers / header
+Optional request headers (@code{name} + @code{value}).
+@item poll-cron
+Required for read mode.
+@item cookie-jar
+Filesystem path for a persistent cookie jar. Omit for an in-memory jar
+private to that transport. When two or more HTTP transports use the
+@emph{same} path, they share the on-disk cookie store (for example login
+and data transports reusing a session).
+@item auth
+See below.
+@end table
+
+Authentication (@code{<auth type="...">}):
+
+@table @code
+@item none
+No credentials.
+@item basic
+@code{<username>}, @code{<password>}.
+@item header
+@code{<token>} sent as Authorization (Bearer-style).
+@item form
+Login to @code{<login-url>} with @code{<login-method>}, then
+username/password or explicit @code{<body>} /
+@code{<content-type>}. Optional @code{<relogin-on-status>} (e.g.@: 401).
+@end table
+
+@strong{Tip:} @code{https://} works with the same options as @code{http://}.
+For a site that needs login cookies, share one @code{<cookie-jar>} path
+across the login/data transports and use @code{auth type="form"} (see
+@ref{Configuration Tips}).
+
+@node Process Transport Reference
+@subsection process-transport
+
+Oneshot @code{exec} (no shell).
+
+Mandatory: @code{<command>}, @code{<user>}, @code{<timeout-ms>} (@math{> 0}).
+
+@example
+<transport id="helper" plugin="process-transport">
+  <command>/usr/local/bin/fetch-status</command>
+  <arg>--json</arg>
+  <user>nobody</user>
+  <timeout-ms>5000</timeout-ms>
+  <mode>read</mode>
+  <poll-cron>0 0 * * * *</poll-cron>
+</transport>
+@end example
+
+@table @code
+@item command
+Executable path (no shell).
+@item arg
+Repeatable argv element.
+@item user
+After @code{fork}, the child drops privileges to this account.
+@item timeout-ms
+On expiry the child is killed; the transport reports an error.
+@item mode
+@code{read} (default): capture stdout until EOF, wait for exit.
+@code{write}: write the payload to stdin, close stdin, wait for exit.
+@item workdir
+Optional working directory.
+@item poll-cron
+Optional for read.
+@end table
+
+Stderr is logged, never mixed into the data payload. Non-zero exit status
+is an error.
+
+@strong{Tip:} this plugin is for helpers that exit quickly (print JSON and
+quit). To poll them forever, add @code{<poll-cron>}. It will not keep a
+daemon child running; use systemd plus @acronym{HTTP}/adapter/file if you
+need a permanent process (@pxref{Configuration Tips}).
+
+@node Adapter Transport Reference
+@subsection adapter-transport
+
+Long-lived @acronym{TCP} @acronym{GDBus} client to a
+@command{starter-configurable-adapter} peer. Read mode subscribes to
+adapter value maps and emits a JSON object of numeric keys; write mode
+sends a JSON object of numbers via the adapter @code{SetData} path.
+
+Mandatory: @code{<address>}, @code{<port>}, @code{<mode>}.
+
+@example
+<transport id="stca-rx" plugin="adapter-transport">
+  <address>127.0.0.1</address>
+  <port>42102</port>
+  <mode>read</mode>
+</transport>
+@end example
+
+@table @code
+@item address
+Host of the adapter @acronym{GDBus} TCP endpoint.
+@item port
+TCP port (1--65535).
+@item mode
+@code{read} or @code{write} (exclusive per transport instance).
+@end table
+
+The transport reconnects with exponential backoff if the peer drops.
+
+@strong{Tip:} prefer this when the vendor protocol already lives in a
+@command{starter-configurable-adapter} plugin. @acronym{STCS} only moves
+numeric JSON maps (@pxref{Configuration Tips}).
+
+@node Tuya Direct Transport Reference
+@subsection tuya-direct
+
+@strong{Warning:} this transport was written to drive Tuya devices on the
+@acronym{LAN}, but it has not been tested end-to-end yet.  During setup
+the devices under test did not expose a local connection, so the plugin
+could not be exercised against real hardware.
+
+Talks to a Tuya device on the LAN at @code{host}:@code{port} (default
+port 6668). Payloads toward readers/writers are @acronym{DPS}-only JSON
+objects such as @code{@{ "1": true, "2": 210 @}}. Protocol framing stays
+inside the transport.
+
+Read and write transports for the same device should share one
+@acronym{TCP} connection via the same @code{<socket-group>} id. Omit
+@code{socket-group} for a private socket.
+
+@example
+<transport id="tuya-rx" plugin="tuya-direct">
+  <socket-group>demo-device</socket-group>
+  <host>192.168.1.50</host>
+  <port>6668</port>
+  <device-id>REPLACE_DEVICE_ID</device-id>
+  <local-key>0123456789abcdef</local-key>
+  <mode>read</mode>
+  <heartbeat-s>9</heartbeat-s>
+  <status-on-connect>true</status-on-connect>
+  <stale-timeout-s>120</stale-timeout-s>
+</transport>
+@end example
+
+See also @file{examples/tuya-direct/tuya-direct.stcs.xml}.
+
+@table @code
+@item host
+Device @acronym{IP} or hostname.
+@item port
+@acronym{TCP} port (default 6668).
+@item device-id
+Tuya device id.
+@item local-key
+Local encryption key (do not commit real keys).
+@item mode
+@code{read} or @code{write}.
+@item socket-group
+Optional shared-socket registry key across transports.
+@item protocol-version
+@code{auto} (default) or forced @code{3.1} / @code{3.2} / @code{3.3} /
+@code{3.4} / @code{3.5}.
+@item heartbeat-s
+Heartbeat interval in seconds (default 9).
+@item status-on-connect
+If true (default), query device status when the socket becomes ready.
+@item stale-timeout-s
+Seconds without traffic before a status refresh (default 120).
+@end table
+
+@strong{Tip:} for command and feedback on one device, declare two
+transports (read + write) with the same @code{<socket-group>} so they
+share one @acronym{TCP} connection (@pxref{Configuration Tips}).
+
+@node Tuya Gateway Transport Reference
+@subsection tuya-gateway
+
+@strong{Warning:} like @code{tuya-direct}, this transport targets Tuya
+devices on the @acronym{LAN} (here via a hub), but it has not been tested
+end-to-end yet.  The devices available during development did not expose
+a local connection, so the plugin could not be exercised against real
+hardware.
+
+Same framing and @acronym{DPS} JSON shape as @code{tuya-direct}, but the
+@acronym{TCP} peer is a Tuya LAN hub. In addition to the direct options,
+configure the hub and sub-device identifiers:
+
+@example
+<transport id="tuya-gw-rx" plugin="tuya-gateway">
+  <socket-group>hub-1</socket-group>
+  <host>192.168.1.60</host>
+  <port>6668</port>
+  <device-id>REPLACE_DEVICE_ID</device-id>
+  <local-key>0123456789abcdef</local-key>
+  <gateway-id>REPLACE_GATEWAY_ID</gateway-id>
+  <cid>REPLACE_SUBDEVICE_CID</cid>
+  <mode>read</mode>
+</transport>
+@end example
+
+@table @code
+@item gateway-id
+Hub / gateway device id (required for @code{tuya-gateway}).
+@item cid
+Sub-device client id on that hub (required for @code{tuya-gateway}).
+@end table
+
+All other elements match @ref{Tuya Direct Transport Reference}
+(@code{host}, @code{local-key}, @code{socket-group},
+@code{protocol-version}, heartbeats, and so on).
+@code{<gateway-id>} and @code{<cid>} are rejected on @code{tuya-direct}.
+
+@node Datapoints Reference
+@section Datapoints and Transforms
+
+@example
+<datapoint id="temp-rounded">
+  <transform plugin="formula-transform">
+    <expr>floor(# * 10 + 0.5) / 10</expr>
+  </transform>
+</datapoint>
+@end example
+
+Transforms are optional and applied in document order on every push.
+
+@node Formula Transform Reference
+@subsection formula-transform
+
+Uses the embedded @uref{https://codeplea.com/tinyexpr,TinyExpr} library
+(Lewis Van Winkle): arithmetic, comparisons, and the usual math helpers
+(@code{floor}, @code{abs}, @code{sin}, @dots{}).
+
+@table @code
+@item expr
+Expression string. @code{#} is rewritten to @code{VALUE} (the incoming
+datapoint value) before compilation. The compiled expression is cached.
+@end table
+
+License and attribution: @ref{Third-party Components}, @file{COPYING.ZLIB}.
+
+@node Sampling Transform Reference
+@subsection sampling-transform
+
+@example
+<transform plugin="sampling-transform">
+  <window samples="10"/>   <!-- or duration="5m" -->
+  <reduce>avg</reduce>     <!-- avg | min | max | median -->
+  <mode>sliding</mode>     <!-- sliding | hold -->
+</transform>
+@end example
+
+@table @code
+@item window samples="N"
+Fixed-length sample window.
+@item window duration="..."
+Time window: @code{300}, @code{300s}, @code{5m}, @code{1h}.
+Requires @code{mode=hold}.
+@item reduce
+@code{avg}, @code{min}, @code{max}, or @code{median}.
+@item mode
+@code{sliding} (default) or @code{hold}.
+@item mode=sliding
+Reduce over a sliding window on every push; when full, drop the oldest
+sample.
+@item mode=hold + samples
+Reduce every @var{N} samples; hold the last reduced value between updates.
+@item mode=hold + duration
+Clock-aligned buckets. Emit when the first sample of a new bucket arrives.
+Failed reads do not shift the phase.
+@end table
+
+@strong{Tip:} use @code{sliding} when rules should track a smooth live
+average; use @code{hold} when you want fewer updates (for example a
+5-minute mean that only changes when the window completes).
+
+@node Readers Reference
+@section Readers
+
+Readers bind with @code{transport="..."}.
+
+@node JSON Reader Reference
+@subsection json-reader
+
+@example
+<reader id="api" plugin="json-reader" transport="http-status">
+  <map datapoint="temp-raw" path="$.temperature"/>
+  <map datapoint="mode-fb" path="$.relay">
+    <text-to-value type="map">
+      <item text="off" value="0"/>
+      <item text="on" value="1"/>
+      <default value="0"/>
+    </text-to-value>
+  </map>
+</reader>
+@end example
+
+@itemize
+@item Same path may fan out to multiple datapoints.
+@item Numeric and boolean JSON convert without @code{<text-to-value>}.
+@item Missing paths log a warning and continue.
+@item At most one @code{<text-to-value>} per map
+(@pxref{Text Conversions Reference}).
+@end itemize
+
+@node Stream Reader Reference
+@subsection stream-reader
+
+Parses opaque @code{GBytes}. Each @code{<map>} needs @code{id=} and
+@code{datapoint=}, plus either @code{match=} (regex) or
+@code{offset=}+@code{length=} (bytes).
+
+@table @code
+@item group
+Regex capture index (default 0 = whole match).
+@item on-missing
+@code{warning} (default) or @code{error}.
+@item encoding
+For byte maps: @code{ascii} (default), @code{uint8}, @code{int8},
+@code{uint16be}/@code{le}, @code{int16be}/@code{le},
+@code{uint32be}/@code{le}, @code{int32be}/@code{le}.
+@item text-to-value
+Optional; at most one per map. Allowed only on @emph{regex} maps, or on
+byte maps with @code{encoding="ascii"}. Not valid with numeric byte
+encodings (@code{uint8}, @code{int16be}, @dots{}). Same child elements as
+json-reader (@pxref{Text Conversions Reference}).
+@end table
+
+@node Writers Reference
+@section Writers
+
+Writers bind with @code{transport="..."}. No flush at configure time; the
+first write happens on the first datapoint change.
+
+@table @code
+@item write-attempts
+Total attempts for the same bytes on transport failure (default 1,
+minimum 1). Cancelled superseding writes are not retried.
+@end table
+
+@node JSON Writer Reference
+@subsection json-writer
+
+@example
+<writer id="out-json" plugin="json-writer" transport="file-out">
+  <write-attempts>3</write-attempts>
+  <template><![CDATA[
+@{ "setpoint": 0, "mode": "auto" @}
+]]></template>
+  <map datapoint="out-setpoint" path="$.setpoint"/>
+  <map datapoint="out-mode" path="$.mode"/>
+</writer>
+@end example
+
+@code{<template>} must be valid JSON. Maps update simple @code{$.a.b}
+paths (no filters or array indices). The same path may be driven by
+several datapoints: each @code{value-changed} writes that path (last
+writer wins for overlapping updates). Optional @code{<value-to-text>}
+per map (at most one).
+
+@node Stream Writer Reference
+@subsection stream-writer
+
+@strong{Text} (@code{encoding="text"}, default): template with
+@code{@{@{id@}@}} placeholders; maps are @code{id=}+@code{datapoint=} only.
+Placeholders that are never updated stay as literal text in the output.
+
+@strong{Binary} (@code{encoding="hex"}): hex template (whitespace
+allowed); maps require @code{offset=}+@code{length=} and a numeric
+@code{encoding} as in stream-reader. @code{value-to-text} is only valid
+with @code{encoding="ascii"}.
+
+@node Text Conversions Reference
+@section Text Conversions
+
+@subheading text-to-value (readers)
+
+@table @code
+@item type="date"
+@code{<format>} (strftime-like), optional @code{<timezone>} (of the
+string; empty/@code{UTC} default), optional @code{<local-timezone>} (for
+day-relative kinds). @code{<value>}: @code{unix}, @code{unix-ms},
+@code{day-minutes}, @code{day-seconds}, @code{day-ms}.
+@item type="map"
+@code{<item text="..." value="..."/>} plus optional
+@code{<default value="..."/>}.
+@end table
+
+@subheading value-to-text (writers)
+
+@table @code
+@item type="date"
+Format a numeric timestamp/day-offset (same child elements as above).
+@item type="map"
+@code{<item value="..." text="..."/>}, @code{<default text="..."/>}.
+@end table
+
+@node IO Reference
+@section Inputs, Outputs, and Bindings
+
+Declare @acronym{ST} peers under @code{<inputs>} and @code{<outputs>},
+then wire datapoints with @code{<bindings>}. Names must be unique within
+their list. Values use the same numeric model as
+@code{libstarter-core} (@code{STInput} / @code{STOutput}).
+
+@node Inputs Reference
+@subsection input
+
+Declare under @code{<inputs>}. Each entry becomes an @code{STInput}
+published by this service.
+
+@example
+<inputs>
+  <input name="ShellyHT:temperature"
+         description="Room temperature from Shelly H&amp;T"
+         unit="celsius" min="-10" max="50"
+         step="0.01" val="0"/>
+  <input name="ShellyHT:humidity"
+         unit="percent" min="0" max="100"
+         step="0.1" val="0" flags="no-history"/>
+</inputs>
+@end example
+
+@table @code
+@item name
+Required. Peer id seen by @command{starter-core} (typically
+@code{Namespace:signal}). Must be unique among inputs.
+@item description
+Optional human-readable text (default empty).
+@item unit
+Required. Quantity kind; parsed with @code{st_unit_from_string}
+(case-insensitive). @xref{Unit Tokens Reference}.
+@item min
+Required. Lower bound of the numeric range.
+@item max
+Required. Upper bound of the numeric range.
+@item step
+Required. Quantization step used when writing the value.
+@item val
+Required. Initial value at service start.
+@item flags
+Optional. Comma-separated (or pipe-separated) tokens, or a numeric
+literal; parsed with @code{st_io_flags_from_string}. Omit or empty for
+no flags. @xref{IO Flags Reference}.
+@end table
+
+@node Outputs Reference
+@subsection output
+
+Declare under @code{<outputs>}. Each entry becomes an @code{STOutput}.
+Attributes match @code{<input>} (@pxref{Inputs Reference}); the only
+extra child is optional @code{<override-timeout>}.
+
+@example
+<outputs>
+  <output name="KitEastLight:switch"
+          description="Kitchen east light"
+          unit="onoff" min="0" max="1" step="1" val="0">
+    <override-timeout>60s</override-timeout>
+  </output>
+</outputs>
+@end example
+
+@table @code
+@item name
+Required. Unique among outputs.
+@item description
+Optional (default empty).
+@item unit
+Required. @xref{Unit Tokens Reference}.
+@item min / max / step / val
+Required. Same meaning as on @code{<input>}.
+@item flags
+Optional. @xref{IO Flags Reference}.
+@item override-timeout
+Optional child element (not an attribute). Duration after which a
+@code{MANUAL_OVERRIDE} on this output is cleared if the plant value
+still disagrees. Bare integer = milliseconds; or @code{60s} /
+@code{5m} / @code{1h} / @code{1000ms}. @code{0} or omitted = never
+auto-clear (@pxref{Command and Feedback}). At most one such child;
+other children are rejected.
+@end table
+
+@node Unit Tokens Reference
+@subsection unit attribute
+
+The @code{unit} attribute is the lowercase token returned by
+@code{st_unit_to_string} / accepted by @code{st_unit_from_string} in
+@code{libstarter-core}. Parsing is case-insensitive; surrounding
+whitespace is stripped. Unknown tokens are a hard config error.
+
+@table @code
+@item null
+Dimensionless / unspecified.
+@item celsius / fahrenheit / kelvin
+Temperature.
+@item percent
+Percentage.
+@item bar / pa / hpa / kpa / mpa / mbar / psi / atm
+Pressure.
+@item onoff
+Binary @code{0}/@code{1}.
+@item enum
+Discrete enumerated value (numeric index).
+@item v / mv / kv
+Voltage.
+@item a / ma / ka
+Current.
+@item ohm
+Resistance.
+@item hz
+Frequency.
+@item w / kw / mw
+Active power.
+@item var / kvar
+Reactive power.
+@item va / kva
+Apparent power.
+@item wh / kwh
+Energy (watt-hour family).
+@item j / kj / mj
+Energy (joule family).
+@item seconds / minutes / hours / ms / days
+Time.
+@item mm / cm / m / km
+Length.
+@item m2
+Area (square metre).
+@item ml / l / m3
+Volume.
+@item g / kg / t
+Mass.
+@item m_s / km_h
+Speed.
+@item rpm
+Rotational speed.
+@item l_min / m3_h
+Volumetric flow.
+@item degree / radian
+Angle.
+@item lux
+Illuminance.
+@item ppm / ppb
+Concentration.
+@item db / dba
+Level / A-weighted sound level.
+@item ph
+Acidity.
+@item count / ratio
+Dimensionless count or ratio.
+@item bps / kbps / mbps
+Bit rate.
+@item byte / kib / mib / gib
+Data size.
+@end table
+
+@node IO Flags Reference
+@subsection flags attribute
+
+Parsed by @code{st_io_flags_from_string}. Tokens may be separated by
+@code{,} or @code{|}. Underscore and hyphen aliases are accepted where
+noted. A bare decimal or @code{0x@dots{}} literal sets the bitmask
+directly.
+
+@table @code
+@item manual_override / manual-override
+@code{ST_IO_FLAG_MANUAL_OVERRIDE}.
+@item software_override / software-override
+@code{ST_IO_FLAG_SOFTWARE_OVERRIDE}.
+@item no_history / no-history
+@code{ST_IO_FLAG_NO_HISTORY} (do not record history for this I/O).
+@item usr1 / usr2 / usr3 / usr4
+User flag bits (@code{ST_IO_FLAG_USR1}@dots{}@code{USR4}).
+@end table
+
+@node Bindings Reference
+@subsection bind
+
+Declare under @code{<bindings>}. Each datapoint may appear in at most
+one bind. An input may be bound once. An output may have at most one
+@code{command} bind and one @code{feedback} bind.
+
+@example
+<bindings>
+  <bind datapoint="temp-rounded" input="EX:temp"/>
+  <bind datapoint="out-setpoint" output="EX:setpoint"/>
+  <bind datapoint="out-mode-fb" output="EX:mode"
+        role="feedback" settle-delay="5s"/>
+</bindings>
+@end example
+
+@table @code
+@item datapoint
+Required. Id of an existing datapoint.
+@item input
+Bind datapoint → @code{STInput}. Exactly one of @code{input} or
+@code{output} must be set.
+@item output
+Bind datapoint ↔ @code{STOutput} (command and/or feedback).
+@item role
+Optional on output binds: @code{command} (default) or @code{feedback}.
+@code{role=feedback} requires @code{output=} (not @code{input=}).
+@item settle-delay
+Only with @code{role=feedback}. Ignore command/feedback mismatches for
+this duration after a command write. Duration syntax matches
+@code{override-timeout} (bare ms, or @code{s}/@code{m}/@code{h}/@code{ms}
+suffix). Default @code{5s} when omitted; @code{0} disables the settle
+window. @pxref{Command and Feedback}.
+@end table
+
+@node Configuration Tips
+@section Configuration Tips
+
+Each tip names a common goal and the usual plugin combination. Details
+for every option are in the sections above. Remember the hard rule:
+one transport is claimed by at most one reader @emph{or} one writer
+(@pxref{Component Roles}).
+
+@subheading HTTPS API with authentication
+
+Use @code{http-transport} with an @code{https://} @code{<url>}
+(@pxref{HTTP Transport Reference}).
+
+@itemize
+@item
+@strong{Bearer / API token:}
+@code{<auth type="header"><token>@dots{}</token></auth>}.
+@item
+@strong{HTTP Basic:}
+@code{<auth type="basic">} with @code{<username>} / @code{<password>}.
+@item
+@strong{Form login then cookie session:} give every related HTTP
+transport the @emph{same} @code{<cookie-jar>} path. Put
+@code{<auth type="form">} with @code{<login-url>} (and body or
+username/password) on the transports that need the session. Optional
+@code{<relogin-on-status>401,403</relogin-on-status>} retries login when
+the server rejects the cookie.
+@end itemize
+
+Poll with @code{GET} + @code{<poll-cron>}, parse with @code{json-reader},
+bind to an input. For a POST that carries a body, use a write transport
+(@code{method} @code{POST}/@code{PUT}, no poll) and a writer.
+
+@subheading Keep talking to a remote peer continuously
+
+Choose the transport that matches the protocol:
+
+@itemize
+@item
+@strong{STARTER adapter (GDBus over TCP):}
+@code{adapter-transport} stays connected and reconnects with backoff
+(@pxref{Adapter Transport Reference}). Use separate read and write
+transports (each claims its own connection to the same
+@code{address}:@code{port}).
+@item
+@strong{Tuya on the LAN:}
+@code{tuya-direct} / @code{tuya-gateway} keep a @acronym{TCP} socket,
+heartbeat, and optional status refresh
+(@pxref{Tuya Direct Transport Reference}). Share one socket between
+read and write with the same @code{<socket-group>}.
+@item
+@strong{HTTP:}
+there is no idle keep-alive ``session process''; schedule
+@code{<poll-cron>} (and form-auth cookie jars) so the service chats on
+your timetable.
+@end itemize
+
+@subheading Run an external helper on a schedule
+
+@code{process-transport} is @emph{oneshot}: it @code{exec}s, captures
+stdout (read) or feeds stdin (write), waits for exit, then stops
+(@pxref{Process Transport Reference}). It does @emph{not} keep a child
+daemon forever.
+
+If you want fresh data every minute, add @code{<poll-cron>} on a read
+transport (as in @file{examples/current-time/}). If you need a
+long-lived process, run it under systemd/supervisord and have
+@acronym{STCS} talk to it over @acronym{HTTP}, a file drop, or an
+adapter---not via a single never-exiting @code{process-transport}.
+
+@subheading JSON cloud or device status into STARTER
+
+@example
+http-transport (GET + poll-cron)
+  → json-reader (path maps)
+  → datapoint [+ formula / sampling]
+  → bind input=
+@end example
+
+See @file{examples/space-track/} and @file{examples/shelly-ht/}.
+
+@subheading Drive a device URL or RPC from an output
+
+@example
+bind output= (command)
+  → datapoint → stream-writer or json-writer
+  → http-transport (POST/PUT, or write-target=url)
+@end example
+
+For Shelly-style @code{Switch.Set?on=@{@{payload@}@}}, set
+@code{<write-target>url</write-target>} and put @code{@{@{payload@}@}}
+in @code{<url>}. Pair with a second read pipeline and
+@code{role="feedback"} when the device reports state
+(@pxref{Command and Feedback}).
+
+@subheading Binary or fixed-layout payloads
+
+Use @code{stream-reader} / @code{stream-writer} with
+@code{encoding="hex"} (and offset/length maps), not JSON plugins
+(@pxref{Stream Reader Reference}, @ref{Stream Writer Reference}).
+
+@subheading Round, scale, or average noisy values
+
+Stack transforms on the datapoint (@pxref{Datapoints Reference}):
+
+@itemize
+@item
+@code{formula-transform} for @code{#/10}, clamps, rounding
+(@pxref{Formula Transform Reference}).
+@item
+@code{sampling-transform} with @code{mode=sliding} for a moving
+average, or @code{mode=hold} so a new average appears only every
+@var{N} samples / time bucket (@pxref{Sampling Transform Reference}).
+@end itemize
+
+@subheading Enumerations and timestamps in text
+
+On a reader map, add @code{<text-to-value type="map">} to turn
+@code{"off"}/@code{"on"} into @code{0}/@code{1}, or
+@code{type="date"} for clock fields (@pxref{Text Conversions Reference}).
+Writers use the inverse @code{<value-to-text>}.
+
+@subheading Drop-folder or file snapshot
+
+@code{file-transport} in @code{read} mode with @code{<poll-cron>}
+re-reads a path; @code{write}/@code{append} for outbound files
+(@pxref{File Transport Reference}). Combine with @code{json-reader} or
+@code{stream-reader} like any other transport.
+
+@subheading Complex vendor protocol already in an adapter
+
+Run @command{starter-configurable-adapter} with its plugin, then in
+@acronym{STCS} use @code{adapter-transport} + @code{json-reader} /
+@code{json-writer} (@pxref{Adapter Transport Reference}). Keep the
+protocol out of @acronym{STCS} @acronym{XML}.
+
+@subheading Retries when a write fails
+
+On the writer, set @code{<write-attempts>} and optional
+@code{<write-retry-backoff>} (@pxref{Writers Reference}). The base
+writer re-sends the same bytes; the transport only reports success or
+error.
+
+@node Writing Plugins
+@chapter Writing Plugins
+
+This chapter is for developers extending @acronym{STCS} with a new
+@code{.so}.
+
+@node Plugin Lifecycle
+@section Plugin Lifecycle
+
+@enumerate
+@item
+@strong{Scan} (runlevel 0). The service opens every shared module under
+the plugin directory (files whose name ends with the platform module
+suffix, e.g.@: @code{.so}). Each module must export
+@code{stcs_plugin_get_info}. The returned @code{STCSPluginInfo} supplies
+a unique @emph{name}, a @emph{category}, and a @emph{version}. The module
+is then closed; only the metadata and path are kept.
+@item
+@strong{Instantiate} (config parse). When @acronym{XML} references
+@code{plugin="that-name"}, the service reloads the module, resolves
+@code{stcs_plugin_create}, and expects a @code{GObject} of the right
+base type (@code{STCSTransport}, @code{STCSReader}, @code{STCSWriter}, or
+@code{STCSTransform}).
+@item
+@strong{Configure}. The core calls the class @code{configure} vfunc with
+the plugin's @acronym{XML} subtree (and, for readers/writers, a datapoint
+lookup callback).
+@end enumerate
+
+Duplicate plugin names abort the scan. A missing
+@code{stcs_plugin_get_info} symbol is a hard error for that file.
+
+@node Plugin Categories and Exports
+@section Categories and Required Exports
+
+Every plugin module exports the same two symbols. Include the header for
+the category you implement (@file{transport.h}, @file{reader.h},
+@file{writer.h}, or @file{transform.h}).
+
+@example
+#include <gmodule.h>
+#include "plugin.h"
+#include "starter/configurable-service/transform.h"
+
+G_MODULE_EXPORT STCSPluginInfo *
+stcs_plugin_get_info (void)
+@{
+  return stcs_plugin_info_new ("my-transform",
+                               STCS_PLUGIN_CATEGORY_TRANSFORM,
+                               "0.1.0");
+@}
+
+G_MODULE_EXPORT GObject *
+stcs_plugin_create (void)
+@{
+  return g_object_new (STCS_TYPE_MY_TRANSFORM, NULL);
+@}
+@end example
+
+Categories (@code{STCSPluginCategory}):
+
+@table @code
+@item STCS_PLUGIN_CATEGORY_TRANSPORT
+Subclass @code{STCSTransport}.
+@item STCS_PLUGIN_CATEGORY_READER
+Subclass @code{STCSReader}.
+@item STCS_PLUGIN_CATEGORY_WRITER
+Subclass @code{STCSWriter}.
+@item STCS_PLUGIN_CATEGORY_TRANSFORM
+Subclass @code{STCSTransform}.
+@end table
+
+The config @code{plugin="my-transform"} string must match the name passed
+to @code{stcs_plugin_info_new}.
+
+@node Building a Plugin
+@section Building and Installing
+
+Ship the module as a libtool @code{-module} shared object linked against
+@code{libstarter-configurable-service} (and @code{starter-core} /
+GLib as needed). Install it next to the other plugins so the scan finds
+it, or point @option{--plugin-dir} at your build directory while
+developing.
+
+Headers of interest:
+
+@itemize
+@item @file{starter/configurable-service/plugin.h}
+@item @file{starter/configurable-service/transport.h}
+@item @file{starter/configurable-service/reader.h}
+@item @file{starter/configurable-service/writer.h}
+@item @file{starter/configurable-service/transform.h}
+@item @file{starter/configurable-service/datapoint.h}
+@end itemize
+
+The subsections below give a minimal implementation sketch per category.
+For production code, study the shipped plugins under @file{plugins/}.
+
+@node Transport Plugin API
+@section Transport Plugin API
+
+Override on @code{STCSTransportClass}:
+
+@table @code
+@item configure
+Parse the transport's @acronym{XML} children; return @code{FALSE} on error.
+@item start_write
+Begin one write. The base class guarantees at most one in flight. When
+done, call @code{stcs_transport_finish_write()} or
+@code{stcs_transport_finish_write_error()} with the same @code{op_id}.
+The @code{GBytes} remains valid until finish.
+@end table
+
+For reads, emit @code{stcs_transport_emit_data_ready()} with the payload,
+or @code{stcs_transport_emit_data_error()} on failure. Writers enqueue
+via @code{stcs_transport_write()} (queue depth 1).
+
+@subheading Implementation sketch
+
+@example
+G_DECLARE_FINAL_TYPE (MyTransport, my_transport,
+                      MY, TRANSPORT, STCSTransport)
+
+static gboolean
+my_transport_configure (STCSTransport *t,
+                        xmlNodePtr node,
+                        GError **error)
+@{
+  /* parse <path>, <mode>, @dots{} from @var{node} */
+  return TRUE;
+@}
+
+static void
+my_transport_start_write (STCSTransport *t,
+                          guint64 op_id,
+                          GBytes *data)
+@{
+  /* send bytes; then: */
+  stcs_transport_finish_write (t, op_id,
+                               g_bytes_get_size (data));
+@}
+
+/* On a successful read: */
+/* stcs_transport_emit_data_ready (t, bytes); */
+
+static void
+my_transport_class_init (MyTransportClass *klass)
+@{
+  STCSTransportClass *tc = STCS_TRANSPORT_CLASS (klass);
+  tc->configure = my_transport_configure;
+  tc->start_write = my_transport_start_write;
+@}
+
+G_MODULE_EXPORT STCSPluginInfo *
+stcs_plugin_get_info (void)
+@{
+  return stcs_plugin_info_new ("my-transport",
+                               STCS_PLUGIN_CATEGORY_TRANSPORT,
+                               "0.1.0");
+@}
+@end example
+
+@node Reader Plugin API
+@section Reader Plugin API
+
+Override on @code{STCSReaderClass}:
+
+@table @code
+@item configure
+Parse maps and options. Resolve datapoint ids with the provided lookup
+callback, then @code{stcs_reader_add_mapping(key, datapoint)}.
+@item parse
+Given a @code{GBytes} payload, extract values and call
+@code{stcs_reader_push_value(key, value)} for each mapped key.
+@end table
+
+The core binds the reader to its transport
+(@code{stcs_reader_set_transport}) and connects @code{data-ready} /
+@code{data-error}. Optional sync hooks wrap @code{parse} for feedback
+alignment.
+
+@subheading Implementation sketch
+
+@example
+G_DECLARE_FINAL_TYPE (MyReader, my_reader,
+                      MY, READER, STCSReader)
+
+static gboolean
+my_reader_configure (STCSReader *r,
+                     xmlNodePtr node,
+                     STCSDatapointLookupFunc lookup,
+                     gpointer lookup_data,
+                     GError **error)
+@{
+  STCSDatapoint *dp = lookup ("temp", lookup_data);
+  if (dp == NULL)
+    return FALSE;
+  stcs_reader_add_mapping (r, "temp", dp);
+  return TRUE;
+@}
+
+static gboolean
+my_reader_parse (STCSReader *r,
+                 GBytes *data,
+                 GError **error)
+@{
+  gdouble v = /* extract from @var{data} */ 0.0;
+  return stcs_reader_push_value (r, "temp", v, error);
+@}
+
+static void
+my_reader_class_init (MyReaderClass *klass)
+@{
+  STCSReaderClass *rc = STCS_READER_CLASS (klass);
+  rc->configure = my_reader_configure;
+  rc->parse = my_reader_parse;
+@}
+@end example
+
+@node Writer Plugin API
+@section Writer Plugin API
+
+Override on @code{STCSWriterClass}:
+
+@table @code
+@item configure
+Parse template and maps; @code{stcs_writer_add_mapping(key, datapoint)}.
+@item write_value
+Called when a mapped datapoint changes. Update the outbound buffer and
+send it (typically @code{stcs_writer_write_bytes()}).
+@end table
+
+@code{<write-attempts>} is handled by the base writer (retry same bytes
+on transport write-error). Connect acknowledgement via the writer ack
+hook used by runlevel wiring.
+
+@subheading Implementation sketch
+
+@example
+G_DECLARE_FINAL_TYPE (MyWriter, my_writer,
+                      MY, WRITER, STCSWriter)
+
+static gboolean
+my_writer_configure (STCSWriter *w,
+                     xmlNodePtr node,
+                     STCSDatapointLookupFunc lookup,
+                     gpointer lookup_data,
+                     GError **error)
+@{
+  STCSDatapoint *dp = lookup ("out", lookup_data);
+  if (dp == NULL)
+    return FALSE;
+  stcs_writer_add_mapping (w, "out", dp);
+  return TRUE;
+@}
+
+static gboolean
+my_writer_write_value (STCSWriter *w,
+                       const gchar *key,
+                       gdouble value,
+                       GError **error)
+@{
+  gchar *text = g_strdup_printf ("%g\n", value);
+  GBytes *bytes = g_bytes_new_take (text, strlen (text));
+  gboolean ok = stcs_writer_write_bytes (w, bytes, error);
+  g_bytes_unref (bytes);
+  return ok;
+@}
+
+static void
+my_writer_class_init (MyWriterClass *klass)
+@{
+  STCSWriterClass *wc = STCS_WRITER_CLASS (klass);
+  wc->configure = my_writer_configure;
+  wc->write_value = my_writer_write_value;
+@}
+@end example
+
+@node Transform Plugin API
+@section Transform Plugin API
+
+Override on @code{STCSTransformClass}:
+
+@table @code
+@item configure
+Parse transform-specific @acronym{XML}.
+@item process
+Map @code{in} → @code{*out}; return @code{FALSE} on error.
+@end table
+
+Transforms are owned by datapoints and run in order on every push.
+
+@subheading Implementation sketch
+
+@example
+G_DECLARE_FINAL_TYPE (MyScale, my_scale,
+                      MY, SCALE, STCSTransform)
+
+struct _MyScale
+@{
+  STCSTransform parent_instance;
+  gdouble factor;
+@};
+
+static gboolean
+my_scale_configure (STCSTransform *t,
+                    xmlNodePtr node,
+                    GError **error)
+@{
+  MyScale *self = MY_SCALE (t);
+  self->factor = 1.0;
+  /* parse optional <factor> from @var{node} */
+  return TRUE;
+@}
+
+static gboolean
+my_scale_process (STCSTransform *t,
+                  gdouble in,
+                  gdouble *out,
+                  GError **error)
+@{
+  MyScale *self = MY_SCALE (t);
+  *out = in * self->factor;
+  return TRUE;
+@}
+
+static void
+my_scale_class_init (MyScaleClass *klass)
+@{
+  STCSTransformClass *tc = STCS_TRANSFORM_CLASS (klass);
+  tc->configure = my_scale_configure;
+  tc->process = my_scale_process;
+@}
+@end example
+
+@node Copying
+@appendix Copying
+
+The @command{starter-configurable-service} program, plugins, and examples
+are free software: you can redistribute them and/or modify them under the
+terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version (@pxref{GNU General Public License}).
+
+The @code{libstarter-configurable-service} library is free software under
+the GNU Lesser General Public License version 3 or later
+(@pxref{GNU Lesser General Public License}).
+
+This program is distributed in the hope that it will be useful, but
+WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+General Public License for more details.
+
+Bundled third-party code is described in the following appendix; TinyExpr
+remains under the Zlib license.
+
+@node Third-party Components
+@appendix Third-party Components
+
+@section TinyExpr
+
+The @code{formula-transform} plugin embeds
+@uref{https://codeplea.com/tinyexpr,TinyExpr}, written by Lewis Van Winkle
+(@uref{http://CodePlea.com}). The sources shipped in this tree are the
+upstream files with their original copyright and license notice retained
+(@file{plugins/transform/formula-transform/tinyexpr.c} and
+@file{tinyexpr.h}). A copy of the notice is also in @file{COPYING.ZLIB}.
+
+@include zlib.texi
+
+@node GNU Free Documentation License
+@appendix GNU Free Documentation License
+
+@include fdl.texi
+
+@node GNU General Public License
+@appendix GNU General Public License
+
+@include gpl.texi
+
+@node GNU Lesser General Public License
+@appendix GNU Lesser General Public License
+
+The @code{libstarter-configurable-service} library is free software: you
+can redistribute it and/or modify it under the terms of the GNU Lesser
+General Public License as published by the Free Software Foundation,
+either version 3 of the License, or (at your option) any later version.
+The full text follows.
+
+@include lgpl.texi
+
+@bye
