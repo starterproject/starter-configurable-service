@@ -165,9 +165,7 @@ static const gchar *FEEDBACK_XML =
   "  </outputs>\n"
   "  <bindings>\n"
   "    <bind datapoint=\"fb\" output=\"OUT\" role=\"feedback\"\n"
-  "          settle-delay=\"60ms\"/>\n"
-  "  </bindings>\n"
-  "</stcs>\n";
+  "          settle-delay=\"60ms\"/>\n" "  </bindings>\n" "</stcs>\n";
 
 static void
 push_feedback (FeedbackFixture * f, gdouble value)
@@ -261,6 +259,37 @@ test_feedback_settle_then_override (FeedbackFixture * f, gconstpointer unused)
 }
 
 static void
+test_feedback_write_fail_reconciles (FeedbackFixture * f,
+				     gconstpointer unused)
+{
+  STOutput *out;
+  STCSOutputRuntime *rt;
+
+  (void) unused;
+  wire_to_runlevel_2 (f, FEEDBACK_XML);
+  f->ctx.runlevel.current = 3;
+
+  out = g_ptr_array_index (f->ctx.outputs, 0);
+  rt = stcs_context_lookup_output_runtime (&f->ctx, "OUT");
+
+  /* Command in flight; device reports a different value (ignored). */
+  stcs_output_runtime_note_write_pending (rt);
+  push_feedback (f, 0.0);
+  g_assert_cmpfloat (st_output_get_val (out), ==, 10.0);
+
+  /* Transport failed: align to last feedback without MANUAL_OVERRIDE. */
+  stcs_output_runtime_clear_settle_timer (rt);
+  rt->feedback_ignore_until_us = 0;
+  stcs_output_runtime_note_write_ack (rt, FALSE);
+  stcs_output_runtime_reconcile_feedback (rt);
+
+  g_assert_cmpfloat (st_output_get_val (out), ==, 0.0);
+  g_assert_cmpuint (st_output_get_flags (out) & ST_IO_FLAG_MANUAL_OVERRIDE,
+		    ==, 0);
+  g_assert_cmpint (rt->write_state, ==, STCS_OUTPUT_WRITE_IDLE);
+}
+
+static void
 test_feedback_override_timeout_clears (FeedbackFixture * f,
 				       gconstpointer unused)
 {
@@ -300,6 +329,9 @@ main (int argc, char **argv)
 	      fixture_setup, test_feedback_manual_override, fixture_teardown);
   g_test_add ("/stcs/feedback/settle-then-override", FeedbackFixture, NULL,
 	      fixture_setup, test_feedback_settle_then_override,
+	      fixture_teardown);
+  g_test_add ("/stcs/feedback/write-fail-reconciles", FeedbackFixture, NULL,
+	      fixture_setup, test_feedback_write_fail_reconciles,
 	      fixture_teardown);
   g_test_add ("/stcs/feedback/override-timeout-clears", FeedbackFixture, NULL,
 	      fixture_setup, test_feedback_override_timeout_clears,

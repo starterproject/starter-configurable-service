@@ -327,35 +327,33 @@ runlevel_on_output_command_val_changed (GObject * obj, GParamSpec * pspec,
 	    value, error ? error->message : "unknown error");
       g_clear_error (&error);
       stcs_output_runtime_note_write_ack (rt, FALSE);
+      stcs_output_runtime_clear_settle_timer (rt);
+      rt->feedback_ignore_until_us = 0;
+      stcs_output_runtime_reconcile_feedback (rt);
     }
   else
     LOGD ("datapoint `%s' <- output %g (command, write pending)",
 	  stcs_datapoint_get_id (datapoint), value);
 }
 
+/*
+ * Apply device feedback @value to the bound output.
+ * When @force is TRUE, skip settle/pending gates (used after write-fail or
+ * settle expiry when the datapoint will not emit again for an unchanged value).
+ */
 static void
-runlevel_on_feedback_datapoint_changed (STCSDatapoint * datapoint,
-					gdouble value, gpointer user_data)
+runlevel_apply_feedback_value (STCSOutputRuntime * rt, gdouble value,
+			       gboolean force)
 {
-  STCSOutputRuntime *rt = user_data;
-  STOutput *output = rt->output;
+  STOutput *output;
   gdouble current;
   GError *error = NULL;
   guint64 flags;
 
-  (void) datapoint;
-
-  if (output == NULL)
+  if (rt == NULL || rt->output == NULL)
     return;
 
-  if (rt->syncing == 0)
-    {
-      LOGW
-	("feedback datapoint `%s' changed outside read-sync for output `%s' — ignored",
-	 stcs_datapoint_get_id (datapoint), rt->output_name);
-      return;
-    }
-
+  output = rt->output;
   current = st_output_get_val (output);
   if (current == value)
     return;
@@ -376,23 +374,26 @@ runlevel_on_feedback_datapoint_changed (STCSDatapoint * datapoint,
       return;
     }
 
-  /* After a command, ignore feedback until settle-delay elapses. */
-  if (rt->settle_delay_ms > 0
-      && rt->feedback_ignore_until_us > 0
-      && g_get_monotonic_time () < rt->feedback_ignore_until_us)
+  if (!force)
     {
-      LOGD
-	("feedback mismatch on `%s' during settle (cmd=%g device=%g) — ignored",
-	 rt->output_name, current, value);
-      return;
-    }
+      /* After a command, ignore feedback until settle-delay elapses. */
+      if (rt->settle_delay_ms > 0
+	  && rt->feedback_ignore_until_us > 0
+	  && g_get_monotonic_time () < rt->feedback_ignore_until_us)
+	{
+	  LOGD
+	    ("feedback mismatch on `%s' during settle (cmd=%g device=%g) — ignored",
+	     rt->output_name, current, value);
+	  return;
+	}
 
-  if (rt->write_state == STCS_OUTPUT_WRITE_PENDING)
-    {
-      LOGD
-	("feedback mismatch on `%s' while write pending (cmd=%g device=%g) — no override",
-	 rt->output_name, current, value);
-      return;
+      if (rt->write_state == STCS_OUTPUT_WRITE_PENDING)
+	{
+	  LOGD
+	    ("feedback mismatch on `%s' while write pending (cmd=%g device=%g) — no override",
+	     rt->output_name, current, value);
+	  return;
+	}
     }
 
   if (rt->write_state == STCS_OUTPUT_WRITE_FAILED)
@@ -412,7 +413,7 @@ runlevel_on_feedback_datapoint_changed (STCSDatapoint * datapoint,
       return;
     }
 
-  /* idle mismatch → external change */
+  /* idle (or forced settle-end) mismatch → external / unacked device state */
   flags = st_output_get_flags (output);
   if ((flags & ST_IO_FLAG_MANUAL_OVERRIDE) == 0)
     {
@@ -437,6 +438,46 @@ runlevel_on_feedback_datapoint_changed (STCSDatapoint * datapoint,
     }
 
   runlevel_arm_override_timer (rt);
+}
+
+static void
+runlevel_on_feedback_datapoint_changed (STCSDatapoint * datapoint,
+					gdouble value, gpointer user_data)
+{
+  STCSOutputRuntime *rt = user_data;
+
+  if (rt == NULL || rt->output == NULL)
+    return;
+
+  if (rt->syncing == 0)
+    {
+      LOGW
+	("feedback datapoint `%s' changed outside read-sync for output `%s' — ignored",
+	 stcs_datapoint_get_id (datapoint), rt->output_name);
+      return;
+    }
+
+  runlevel_apply_feedback_value (rt, value, FALSE);
+}
+
+void
+stcs_output_runtime_reconcile_feedback (STCSOutputRuntime * rt)
+{
+  STCSDatapoint *dp;
+  gdouble value = 0.0;
+
+  g_return_if_fail (rt != NULL);
+
+  if (rt->feedback_datapoint_id == NULL || rt->context == NULL)
+    return;
+
+  dp =
+    g_hash_table_lookup (rt->context->datapoints, rt->feedback_datapoint_id);
+  if (dp == NULL || !stcs_datapoint_get_value (dp, &value))
+    return;
+
+  /* Force: value-changed will not re-fire for an unchanged device reading. */
+  runlevel_apply_feedback_value (rt, value, TRUE);
 }
 
 static void
@@ -476,6 +517,14 @@ runlevel_writer_ack_hook (const gchar * datapoint_id,
 		rt->output_name,
 		datapoint_id,
 		success ? "true" : "false", (int) rt->write_state);
+	  if (!success)
+	    {
+	      /* Feedback during PENDING/settle was ignored; value-changed
+	       * will not re-fire if the device reading is unchanged. */
+	      stcs_output_runtime_clear_settle_timer (rt);
+	      rt->feedback_ignore_until_us = 0;
+	      stcs_output_runtime_reconcile_feedback (rt);
+	    }
 	  return;
 	}
     }
@@ -547,7 +596,9 @@ runlevel_2_disconnect_bindings (STCSContext * context)
       STCSOutputRuntime *rt = value;
 
       stcs_output_runtime_clear_override_timer (rt);
+      stcs_output_runtime_clear_settle_timer (rt);
       g_clear_pointer (&rt->command_datapoint_id, g_free);
+      g_clear_pointer (&rt->feedback_datapoint_id, g_free);
       rt->syncing = 0;
       rt->write_state = STCS_OUTPUT_WRITE_IDLE;
       rt->settle_delay_ms = 0;
@@ -680,6 +731,8 @@ runlevel_2_enter (STCSContext * context, gpointer user_data, GError ** error)
 
 	  rt->settle_delay_ms = binding->settle_delay_ms;
 	  rt->feedback_ignore_until_us = 0;
+	  g_free (rt->feedback_datapoint_id);
+	  rt->feedback_datapoint_id = g_strdup (binding->datapoint_id);
 
 	  binding->handler_id =
 	    g_signal_connect (datapoint, "value-changed",

@@ -357,8 +357,11 @@ Optional @code{<override-timeout>} on the output clears the override after
 a duration. @code{0} or absent means never auto-clear.
 @end enumerate
 
-Failed writes that later see a feedback mismatch align to the device and
-clear the failed state without raising override.
+On a failed write acknowledgement the runtime clears settle/pending ignore
+and immediately reconciles from the current feedback datapoint value
+(even when that value did not change, so @code{value-changed} would not
+re-fire). Alignment to the device clears the failed state without raising
+override.
 
 Detailed bind attributes are in @ref{Bindings Reference}.
 

@@ -353,8 +353,11 @@ Feedback path
   5. Optional '<override-timeout>' on the output clears the override
      after a duration.  '0' or absent means never auto-clear.
 
-Failed writes that later see a feedback mismatch align to the device and
-clear the failed state without raising override.
+On a failed write acknowledgement the runtime clears settle/pending
+ignore and immediately reconciles from the current feedback datapoint
+value (even when that value did not change, so 'value-changed' would not
+re-fire).  Alignment to the device clears the failed state without
+raising override.
 
 Detailed bind attributes are in *note Bindings Reference::.
 
@@ -3433,54 +3436,54 @@ Node: Thinking in Pipelines6217
 Node: How Plugins Fit In10396
 Node: Runlevels11307
 Node: Command and Feedback12075
-Node: Building and Installing13503
-Node: Dependencies13729
-Node: Build Steps14142
-Node: Running the Service14883
-Node: Command Line15111
-Node: Logging15962
-Node: Configuration Overview16717
-Node: Configuration Examples18470
-Node: Configuration Reference25958
-Node: Document and Global26649
-Node: Cron Reference27059
-Node: Transports Reference27498
-Node: File Transport Reference27956
-Node: HTTP Transport Reference28877
-Node: Process Transport Reference30858
-Node: Adapter Transport Reference32249
-Node: Tuya Direct Transport Reference33309
-Node: Tuya Gateway Transport Reference35428
-Node: Datapoints Reference36804
-Node: Formula Transform Reference37334
-Node: Sampling Transform Reference37928
-Node: Readers Reference39139
-Node: JSON Reader Reference39420
-Node: Stream Reader Reference40211
-Node: Writers Reference41039
-Node: JSON Writer Reference41564
-Node: Stream Writer Reference42333
-Node: Text Conversions Reference42885
-Node: IO Reference43697
-Node: Inputs Reference44262
-Node: Outputs Reference45597
-Node: Unit Tokens Reference46841
-Node: IO Flags Reference48357
-Node: Bindings Reference49065
-Node: Configuration Tips50309
-Node: Writing Plugins55431
-Node: Plugin Lifecycle55839
-Node: Plugin Categories and Exports56945
-Node: Building a Plugin58208
-Node: Transport Plugin API59131
-Node: Reader Plugin API61178
-Node: Writer Plugin API62910
-Node: Transform Plugin API64785
-Node: Copying66205
-Node: Third-party Components67217
-Node: GNU Free Documentation License68814
-Node: GNU General Public License94006
-Node: GNU Lesser General Public License131593
+Node: Building and Installing13677
+Node: Dependencies13903
+Node: Build Steps14316
+Node: Running the Service15057
+Node: Command Line15285
+Node: Logging16136
+Node: Configuration Overview16891
+Node: Configuration Examples18644
+Node: Configuration Reference26132
+Node: Document and Global26823
+Node: Cron Reference27233
+Node: Transports Reference27672
+Node: File Transport Reference28130
+Node: HTTP Transport Reference29051
+Node: Process Transport Reference31032
+Node: Adapter Transport Reference32423
+Node: Tuya Direct Transport Reference33483
+Node: Tuya Gateway Transport Reference35602
+Node: Datapoints Reference36978
+Node: Formula Transform Reference37508
+Node: Sampling Transform Reference38102
+Node: Readers Reference39313
+Node: JSON Reader Reference39594
+Node: Stream Reader Reference40385
+Node: Writers Reference41213
+Node: JSON Writer Reference41738
+Node: Stream Writer Reference42507
+Node: Text Conversions Reference43059
+Node: IO Reference43871
+Node: Inputs Reference44436
+Node: Outputs Reference45771
+Node: Unit Tokens Reference47015
+Node: IO Flags Reference48531
+Node: Bindings Reference49239
+Node: Configuration Tips50483
+Node: Writing Plugins55605
+Node: Plugin Lifecycle56013
+Node: Plugin Categories and Exports57119
+Node: Building a Plugin58382
+Node: Transport Plugin API59305
+Node: Reader Plugin API61352
+Node: Writer Plugin API63084
+Node: Transform Plugin API64959
+Node: Copying66379
+Node: Third-party Components67391
+Node: GNU Free Documentation License68988
+Node: GNU General Public License94180
+Node: GNU Lesser General Public License131767
 
 End Tag Table
 

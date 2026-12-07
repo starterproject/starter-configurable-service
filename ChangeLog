@@ -1,4 +1,14 @@
+2026-12-07  Christian Brunello  <brncrs@gmail.com>
+
+	* Release 0.1.1.
+	* src/runlevel.c, src/internals.c, src/internals.h: On write-ack
+	failure, clear settle/pending ignore and force-reconcile from the
+	current feedback datapoint value.
+	* test/test-feedback.c: Add /stcs/feedback/write-fail-reconciles.
+	* doc/starter-configurable-service.texi: Document write-fail
+	feedback reconcile.
+	* NEWS, configure.ac: Version 0.1.1.
+
 2026-11-15  Christian Brunello  <brncrs@gmail.com>
 
 	* Initial release of starter-configurable-service 0.1.0.
-

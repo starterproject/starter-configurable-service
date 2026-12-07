@@ -71,14 +71,29 @@ stcs_output_runtime_clear_override_timer (STCSOutputRuntime * rt)
 }
 
 void
+stcs_output_runtime_clear_settle_timer (STCSOutputRuntime * rt)
+{
+  if (rt == NULL)
+    return;
+
+  if (rt->settle_timer_id != 0)
+    {
+      g_source_remove (rt->settle_timer_id);
+      rt->settle_timer_id = 0;
+    }
+}
+
+void
 stcs_output_runtime_free (STCSOutputRuntime * rt)
 {
   if (rt == NULL)
     return;
 
   stcs_output_runtime_clear_override_timer (rt);
+  stcs_output_runtime_clear_settle_timer (rt);
   g_free (rt->output_name);
   g_free (rt->command_datapoint_id);
+  g_free (rt->feedback_datapoint_id);
   g_free (rt);
 }
 
@@ -148,6 +163,8 @@ void
 stcs_output_runtime_arm_settle (STCSOutputRuntime * rt)
 {
   g_return_if_fail (rt != NULL);
+
+  stcs_output_runtime_clear_settle_timer (rt);
 
   if (rt->settle_delay_ms == 0)
     {

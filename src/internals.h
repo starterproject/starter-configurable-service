@@ -80,7 +80,9 @@ struct _STCSOutputRuntime
   guint syncing;		/* >0 while a reader parse that feeds this output is active */
   STCSOutputWriteState write_state;
   guint override_timer_id;
+  guint settle_timer_id;	/* one-shot: re-check feedback after settle */
   gchar *command_datapoint_id;	/* datapoint that drives writes; may be NULL */
+  gchar *feedback_datapoint_id;	/* device report; may be NULL */
 };
 
 struct _STCSRunlevel
@@ -153,5 +155,8 @@ void stcs_output_runtime_note_write_ack (STCSOutputRuntime * rt,
 					 gboolean success);
 void stcs_output_runtime_arm_settle (STCSOutputRuntime * rt);
 void stcs_output_runtime_clear_override_timer (STCSOutputRuntime * rt);
+void stcs_output_runtime_clear_settle_timer (STCSOutputRuntime * rt);
+/* Re-apply last feedback value after write-fail / settle (no-op if no fb). */
+void stcs_output_runtime_reconcile_feedback (STCSOutputRuntime * rt);
 
 #endif /* STCS_INTERNALS_H_INCLUDED */

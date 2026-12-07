@@ -1,5 +1,13 @@
 STARTER Configurable Service NEWS — User visible changes
 
+* Version 0.1.1 (2026-12-07) [Christian Brunello]
+
+- On a failed output write acknowledgement, clear settle/pending
+  feedback ignore and immediately reconcile from the current feedback
+  datapoint value (even when that value did not change). Prevents the
+  STOutput from staying stuck after a failed SetData while the device
+  reading is unchanged.
+
 * Version 0.1.0 (2026-11-15) [Christian Brunello]
 
 - First release of starter-configurable-service: XML-driven bridge
@@ -11,4 +19,3 @@ STARTER Configurable Service NEWS — User visible changes
 - Library libstarter-configurable-service under LGPL-3+; program and
   plugins under GPL-3+.
 - Autotools package: dist-xz, Texinfo manual (GPL/LGPL/FDL), pkg-config.
-
